@@ -20,12 +20,50 @@ from src.modules.usage.tokens import TokenUsage
 logger = logging.getLogger("sybeez.ai.voice.transcribe")
 
 _TRANSCRIBE_PROMPT = (
-    'Transcribe the speech in this audio. Reply with only a JSON object '
-    '{"text": "<words spoken>", "language": "<short code>"}. '
-    "Keep the words in the language that was spoken. Do not translate them. "
-    "language is the language being spoken, a short code such as en, hi, ta, te, ml, kn, bn, mr, gu, pa, or ur. "
+    "Transcribe the speech in this audio exactly, word for word. "
+    "Speakers are usually Indian school staff, teachers and parents: expect Indian English (en-IN) "
+    "and Tamil, sometimes mixed in one sentence. Keep each word in the language and script it was spoken in; "
+    "do not translate. Add proper punctuation and capitalisation (full stops, commas, question marks). "
+    "Write numbers, dates, times and class names as digits the way a school writes them, for example "
+    '"Grade 8-A", "20 November", "9:30 am". School words you may hear: attendance, notice, circular, '
+    "timetable, exam, online test, fees, parents, section, roll number, holiday. "
+    'Reply with only a JSON object {"text": "<words spoken>", "language": "<short code>"}. '
+    "language is the main language spoken, a short code such as en, ta, hi, te, ml, kn, bn, mr, gu, pa, or ur. "
     "If there is no speech, set text to an empty string and language to en."
 )
+
+_GENERATION_CONFIG = {
+    "temperature": 0,
+    "responseMimeType": "application/json",
+    "maxOutputTokens": 1024,
+    # Dictation needs no reasoning; thinking only adds latency.
+    "thinkingConfig": {"thinkingBudget": 0},
+}
+
+_HINTS = {
+    "en": "Expected language: Indian English (en-IN).",
+    "ta": "Expected language: Tamil (ta-IN), possibly mixed with English words.",
+    "hi": "Expected language: Hindi (hi-IN), possibly mixed with English words.",
+}
+
+_client: httpx.AsyncClient | None = None
+_client_factory: object = None
+
+
+def _http(timeout: float) -> httpx.AsyncClient:
+    """One pooled client so each dictation reuses the TLS connection to Gemini."""
+    global _client, _client_factory
+    factory = httpx.AsyncClient
+    if _client is None or _client.is_closed or _client_factory is not factory:
+        _client = factory(timeout=timeout, limits=httpx.Limits(max_keepalive_connections=8))
+        _client_factory = factory
+    return _client
+
+
+def language_hint(value: str | None) -> str:
+    raw = (value or "").strip().lower().replace("_", "-").split("-", 1)[0]
+    return _HINTS.get(raw, "")
+
 
 _LANGUAGE_NAMES = {
     "english": "en",
@@ -103,34 +141,54 @@ VOICE_CREDIT_MESSAGE = (
 )
 
 
-async def transcribe_audio(audio: bytes, mime: str | None) -> tuple[str, str, TokenUsage]:
+async def transcribe_audio(
+    audio: bytes, mime: str | None, language: str | None = None
+) -> tuple[str, str, TokenUsage]:
     """Gemini file transcription. The Qwen ASR model is not called."""
     if not audio:
         raise AppError("Audio is empty", code="empty_audio", status_code=400)
     settings = get_settings()
     if not settings.gemini_api_key:
         raise AppError(VOICE_CREDIT_MESSAGE, code="gemini_credits_depleted", status_code=402)
-    return await _gemini(settings, audio, audio_mime(mime))
+    return await _gemini(settings, audio, audio_mime(mime), language_hint(language))
 
 
-async def _gemini(settings, audio: bytes, mime: str) -> tuple[str, str, TokenUsage]:
+def request_body(audio: bytes, mime: str, hint: str = "", *, thinking: bool = False) -> dict:
+    prompt = f"{_TRANSCRIBE_PROMPT} {hint}".strip()
+    config = dict(_GENERATION_CONFIG)
+    if thinking:
+        config.pop("thinkingConfig", None)
+    return {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": mime, "data": base64.b64encode(audio).decode("ascii")}},
+                ]
+            }
+        ],
+        "generationConfig": config,
+    }
+
+
+async def _post(settings, url: str, body: dict) -> httpx.Response:
+    return await _http(settings.llm_timeout_seconds).post(
+        url, json=body, headers={"x-goog-api-key": settings.gemini_api_key}
+    )
+
+
+async def _gemini(settings, audio: bytes, mime: str, hint: str = "") -> tuple[str, str, TokenUsage]:
     from src.modules.usage.tokens import usage_from_provider
 
     model = settings.gemini_transcribe_model
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": _TRANSCRIBE_PROMPT},
-                    {"inlineData": {"mimeType": mime, "data": base64.b64encode(audio).decode("ascii")}},
-                ]
-            }
-        ]
-    }
+    body = request_body(audio, mime, hint)
     try:
-        async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
-            response = await client.post(url, json=body, headers={"x-goog-api-key": settings.gemini_api_key})
+        response = await _post(settings, url, body)
+        if response.status_code == 400 and "thinking" in response.text.lower():
+            # A model without a thinking budget control: retry once with the default config.
+            body = request_body(audio, mime, hint, thinking=True)
+            response = await _post(settings, url, body)
     except httpx.HTTPError as exc:
         logger.warning("gemini transcription failed: %s", type(exc).__name__)
         raise UpstreamError("Could not transcribe the audio") from None

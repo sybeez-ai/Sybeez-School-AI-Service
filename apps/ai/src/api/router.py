@@ -4,6 +4,7 @@ from starlette.requests import HTTPConnection
 
 from src.core.health import liveness, readiness
 from src.modules.assets.router import router as assets_router
+from src.modules.assistant_help.router import router as assistant_help_router
 from src.modules.chat.router import router as chat_router
 from src.modules.classroom.router import router as classroom_router
 from src.modules.conversations.router import router as conversations_router
@@ -53,6 +54,7 @@ api_router.include_router(reading_router)
 api_router.include_router(profile_router)
 api_router.include_router(assets_router)
 api_router.include_router(platform_assistant_router)
+api_router.include_router(assistant_help_router)
 
 
 @api_router.get("/health")
