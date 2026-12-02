@@ -8,10 +8,11 @@ BidiGenerateContentConstrained.
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -114,9 +115,12 @@ async def _student_context(auth, bearer: str | None):
 async def transcribe(
     auth: AuthDep,
     bearer: BearerToken,
+    response: Response,
+    background: BackgroundTasks,
     audio: UploadFile = File(...),
+    language: str = Form(default="", max_length=16),
 ):
-    """Browser fallback when Web Speech fails. Field name is `audio`."""
+    """Dictation clip to text. Field name is `audio`; `language` is an optional hint (en-IN, ta-IN)."""
     if auth.school_id is None and auth.role not in PLATFORM_ROLES:
         raise ForbiddenError("School context required")
     if not await limiter.allow(f"voice-transcribe:{auth.user_id}", limit=30):
@@ -124,18 +128,22 @@ async def transcribe(
     data = await audio.read()
     if not data:
         raise AppError("Audio is empty", code="empty_audio", status_code=400)
+    started = time.perf_counter()
     try:
-        text, language, usage = await transcribe_audio(data, audio.content_type)
+        text, detected, usage = await transcribe_audio(data, audio.content_type, language)
     except AppError:
         raise
     except Exception as exc:
         logger.warning("transcription failed: %s", type(exc).__name__)
         raise UpstreamError("Could not transcribe the audio") from None
+    upstream_ms = round((time.perf_counter() - started) * 1000)
+    response.headers["Server-Timing"] = f"stt;dur={upstream_ms}"
     record = usage_record(
         usage, school_id=auth.school_id, user_id=auth.user_id, role=auth.role, capability="VOICE"
     )
-    await publish_usage(record, bearer)
-    return {"text": text, "language": language}
+    # Usage reporting runs after the reply is sent, so it never delays the transcript.
+    background.add_task(publish_usage, record, bearer)
+    return {"text": text, "language": detected, "ms": upstream_ms}
 
 
 class SpeakRequest(BaseModel):
@@ -361,7 +369,7 @@ async def agent_step(body: StepRequest, auth: AuthDep, bearer: BearerToken):
         if student:
             extra += "\n" + (await profile_prompt_block(auth))[:900]
         declarations = list(body.tools)
-        override = None
+        override = agent.school_admin_system() if body.portal == "school-admin" else None
     messages = []
     for m in body.messages:
         item: dict = {"role": m.role, "content": m.content or ""}

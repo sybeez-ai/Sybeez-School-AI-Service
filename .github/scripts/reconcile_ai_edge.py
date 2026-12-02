@@ -1,5 +1,8 @@
 """Point ai.school.sybeez.ai at the AI target group and open the task port.
 
+When ai.school.sybeez.ai resolves to the Caddy edge (SCHOOL_EDGE_IPS), there is no load
+balancer to reconcile and the script only waits for the public health check.
+
 The public URL is served by the same application load balancer as the school
 API. This only changes the AI host rule, the AI target group, the AI task
 security group, and the AI DNS name. It does not update the API service.
@@ -8,6 +11,7 @@ security group, and the AI DNS name. It does not update the API service.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -174,6 +178,16 @@ def load_balancer_for_host(load_balancers: list[dict], host_ips: set[str]) -> di
         if name and resolve_ips(name) & host_ips:
             return balancer
     return None
+
+
+def served_by_edge_proxy(host_ips: set[str], edge_ips: set[str]) -> bool:
+    """True when the AI host resolves only to the Caddy edge instance (no load balancer).
+
+    The school edge moved from the ALB to a Caddy proxy on one Elastic IP. In that setup
+    there is no target group, listener rule or alias record to reconcile: Caddy finds the
+    AI tasks through Cloud Map, so the deploy only has to wait for the public health check.
+    """
+    return bool(host_ips) and bool(edge_ips) and host_ips <= edge_ips
 
 
 def _print(message: str) -> None:
@@ -387,7 +401,14 @@ def wait_for_public_ok(attempts: int = 18, pause_seconds: float = 10) -> int:
     return status
 
 
+EDGE_IPS = {ip.strip() for ip in os.environ.get("SCHOOL_EDGE_IPS", "43.204.66.92").split(",") if ip.strip()}
+
+
 def main() -> int:
+    host_ips_now = resolve_ips(HOST)
+    if served_by_edge_proxy(host_ips_now, EDGE_IPS):
+        _print(f"{HOST} is served by the Caddy edge ({','.join(sorted(host_ips_now))}); load balancer changes skipped")
+        return 0 if wait_for_public_ok() == 200 else 1
     try:
         groups = aws(["elbv2", "describe-target-groups", "--names", TG_NAME]).get("TargetGroups") or []
     except AwsError as exc:
