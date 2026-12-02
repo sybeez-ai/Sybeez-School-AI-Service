@@ -9,6 +9,7 @@ from reconcile_ai_edge import (
     next_priority,
     record_names_load_balancer,
     select_host_rule,
+    served_by_edge_proxy,
 )
 
 
@@ -73,6 +74,18 @@ class EdgeRules(unittest.TestCase):
         self.assertTrue(record_names_load_balancer(record, "school-alb.ap-south-1.elb.amazonaws.com"))
         self.assertFalse(record_names_load_balancer({"Type": "A", "AliasTarget": {"DNSName": "other.elb.amazonaws.com"}}, "school-alb.ap-south-1.elb.amazonaws.com"))
 
+
+class EdgeProxyTests(unittest.TestCase):
+    def test_edge_ip_only_is_proxy(self):
+        self.assertTrue(served_by_edge_proxy({"43.204.66.92"}, {"43.204.66.92"}))
+
+    def test_load_balancer_ips_are_not_proxy(self):
+        self.assertFalse(served_by_edge_proxy({"13.203.50.10", "15.206.141.247"}, {"43.204.66.92"}))
+
+    def test_mixed_or_empty_is_not_proxy(self):
+        self.assertFalse(served_by_edge_proxy({"43.204.66.92", "13.203.50.10"}, {"43.204.66.92"}))
+        self.assertFalse(served_by_edge_proxy(set(), {"43.204.66.92"}))
+        self.assertFalse(served_by_edge_proxy({"43.204.66.92"}, set()))
 
 if __name__ == "__main__":
     unittest.main()
